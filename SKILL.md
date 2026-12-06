@@ -2,30 +2,31 @@
 name: codex-queue-bridge
 description: >-
   Send tasks or messages to a specific local Codex session by Thread ID using
-  `codex queue` and asynchronously await the completion result via Linux native
-  `inotify` on the session rollout JSONL without polling, `sleep`, or writing
-  SQLite directly. Use when the user gives a Codex Thread ID / session UUID or
-  asks Antigravity to delegate work to, communicate with, or coordinate a
-  running Codex CLI session on Linux.
+  `codex queue` and asynchronously await the completion result via native OS
+  file events (macOS `kqueue` or Linux `inotify`) on the session rollout JSONL
+  without polling, `sleep`, or writing SQLite directly. Use when the user gives
+  a Codex Thread ID / session UUID or asks Antigravity to delegate work to,
+  communicate with, or coordinate a running Codex CLI session on macOS or Linux.
 ---
 
-# Codex Queue Bridge (Linux `inotify`)
+# Codex Queue Bridge (macOS `kqueue` / Linux `inotify`)
 
 Drive a specific local Codex session by Thread ID while preserving its existing
 conversation context. The helper script [codex_bridge.py](./scripts/codex_bridge.py)
-attaches a Linux `inotify` watch to the target rollout JSONL at EOF before
-invoking `codex queue`, then blocks in `select.select` until the queued turn
-emits `task_complete` (or `turn_aborted`), ignoring any prior in-flight turn.
+attaches a native file watcher (`kqueue` `EVFILT_VNODE` on macOS/BSD, `inotify`
+on Linux) to the target rollout JSONL at EOF before invoking `codex queue`,
+then blocks until the queued turn emits `task_complete` (or `turn_aborted`),
+ignoring any prior in-flight turn.
 
 ## Prerequisites
 
-- Linux kernel with `inotify` (uses Python 3.8+ standard library + `libc.so.6`;
-  no extra packages required).
+- macOS (`select.kqueue`) or Linux kernel with `inotify` (`libc.so.6`); uses
+  Python 3.8+ standard library with no extra packages required.
 - `codex` CLI installed with the `codex queue` subcommand (`codex-cli >= 0.171.0`).
 - Target Codex session's **Thread ID** (UUID) and readable rollout file under
   `$CODEX_HOME/sessions/` (defaults to `~/.codex/sessions/`).
 - User approval to run commands outside the workspace sandbox if the agent's
-  sandbox blocks `~/.codex` or `~/.local/opt/...`.
+  sandbox blocks `~/.codex` or `~/.local/bin/codex`.
 
 ## Workflow
 
@@ -47,7 +48,7 @@ emits `task_complete` (or `turn_aborted`), ignoring any prior in-flight turn.
 ### Short one-line instruction
 
 ```bash
-python3 /home/xi/.gemini/config/skills/codex-queue-bridge/scripts/codex_bridge.py \
+python3 ~/.gemini/config/skills/codex-queue-bridge/scripts/codex_bridge.py \
   --thread <THREAD_UUID> \
   --timeout 600 \
   --message "Inspect src/foo.py and report potential race conditions without editing files."
@@ -59,7 +60,7 @@ Write the prompt to a temporary/scratch file first (or pipe via stdin with
 `--message-file -`) to avoid shell-quoting issues:
 
 ```bash
-python3 /home/xi/.gemini/config/skills/codex-queue-bridge/scripts/codex_bridge.py \
+python3 ~/.gemini/config/skills/codex-queue-bridge/scripts/codex_bridge.py \
   --thread <THREAD_UUID> \
   --timeout 600 \
   --message-file /path/to/prompt.txt
@@ -71,7 +72,7 @@ Only add `--resume` if the target session is closed/idle and does not pick up
 queued messages automatically:
 
 ```bash
-python3 /home/xi/.gemini/config/skills/codex-queue-bridge/scripts/codex_bridge.py \
+python3 ~/.gemini/config/skills/codex-queue-bridge/scripts/codex_bridge.py \
   --thread <THREAD_UUID> \
   --resume \
   --cd /path/to/workdir \
@@ -84,7 +85,7 @@ Omit `--message` and `--message-file` to wait for the currently running turn on
 `<THREAD_UUID>` to finish:
 
 ```bash
-python3 /home/xi/.gemini/config/skills/codex-queue-bridge/scripts/codex_bridge.py \
+python3 ~/.gemini/config/skills/codex-queue-bridge/scripts/codex_bridge.py \
   --thread <THREAD_UUID> \
   --timeout 600
 ```

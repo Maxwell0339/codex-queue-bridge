@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ubuntu Linux inotify + `codex queue` bridge for Antigravity <-> Codex communication."""
+"""macOS kqueue / Linux inotify + `codex queue` bridge for Antigravity <-> Codex."""
 
 import argparse
 import ctypes
@@ -29,25 +29,134 @@ def find_rollout_file(codex_home, thread_id):
     return max(matches, key=os.path.getmtime)
 
 
-def init_inotify(rollout_path):
-    """Initialize Linux native inotify and attach a watch to rollout_path."""
-    libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    libc.inotify_init1.argtypes = [ctypes.c_int]
-    libc.inotify_init1.restype = ctypes.c_int
-    libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
-    libc.inotify_add_watch.restype = ctypes.c_int
+def resolve_codex_bin():
+    """Locate the `codex` binary via PATH or common install locations."""
+    found = shutil.which("codex")
+    if found:
+        return found
+    candidates = [
+        os.path.expanduser("~/.local/bin/codex"),
+        "/opt/homebrew/bin/codex",
+        "/usr/local/bin/codex",
+        "/Applications/Codex.app/Contents/Resources/codex",
+    ]
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return "codex"
 
-    fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
-    if fd < 0:
-        err = ctypes.get_errno()
-        raise OSError(err, "inotify_init1 failed: {}".format(os.strerror(err)))
 
-    wd = libc.inotify_add_watch(fd, os.fsencode(rollout_path), WATCH_MASK)
-    if wd < 0:
-        err = ctypes.get_errno()
-        os.close(fd)
-        raise OSError(err, "inotify_add_watch failed: {}".format(os.strerror(err)))
-    return fd
+class InotifyWatcher:
+    """Linux native inotify watcher for a single rollout file."""
+
+    def __init__(self, rollout_path):
+        self._fd = None
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.inotify_init1.argtypes = [ctypes.c_int]
+        libc.inotify_init1.restype = ctypes.c_int
+        libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        libc.inotify_add_watch.restype = ctypes.c_int
+
+        fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        if fd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, "inotify_init1 failed: {}".format(os.strerror(err)))
+
+        wd = libc.inotify_add_watch(fd, os.fsencode(rollout_path), WATCH_MASK)
+        if wd < 0:
+            err = ctypes.get_errno()
+            os.close(fd)
+            raise OSError(err, "inotify_add_watch failed: {}".format(os.strerror(err)))
+        self._fd = fd
+
+    def wait(self, timeout):
+        """Block until the watched file changes or timeout (seconds) expires."""
+        try:
+            ready, _, _ = select.select([self._fd], [], [], timeout)
+        except InterruptedError:
+            return True
+        if not ready:
+            return False
+        while True:
+            try:
+                os.read(self._fd, 65536)
+            except BlockingIOError:
+                break
+        return True
+
+    def close(self):
+        """Close the inotify file descriptor."""
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+
+
+class KqueueWatcher:
+    """macOS / BSD native kqueue watcher (EVFILT_VNODE) for a single rollout file."""
+
+    def __init__(self, rollout_path):
+        self._kq = None
+        self._fd = None
+        try:
+            self._kq = select.kqueue()
+            open_flags = getattr(os, "O_EVTONLY", os.O_RDONLY)
+            self._fd = os.open(rollout_path, open_flags)
+            fflags = (
+                select.KQ_NOTE_WRITE
+                | select.KQ_NOTE_EXTEND
+                | select.KQ_NOTE_ATTRIB
+                | select.KQ_NOTE_DELETE
+                | select.KQ_NOTE_RENAME
+            )
+            event = select.kevent(
+                self._fd,
+                filter=select.KQ_FILTER_VNODE,
+                flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                fflags=fflags,
+            )
+            self._kq.control([event], 0, 0)
+        except Exception:
+            self.close()
+            raise
+
+    def wait(self, timeout):
+        """Block until a kqueue vnode event fires or timeout (seconds) expires."""
+        try:
+            events = self._kq.control(None, 8, timeout)
+        except InterruptedError:
+            return True
+        return bool(events)
+
+    def close(self):
+        """Close the kqueue object and watched file descriptor."""
+        if self._kq is not None:
+            try:
+                self._kq.close()
+            except OSError:
+                pass
+            self._kq = None
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+
+
+def create_file_watcher(rollout_path):
+    """Create the native file watcher for the current OS."""
+    if sys.platform.startswith("linux"):
+        return InotifyWatcher(rollout_path)
+    if hasattr(select, "kqueue"):
+        return KqueueWatcher(rollout_path)
+    raise OSError(
+        "Unsupported platform '{}': neither Linux inotify nor BSD/macOS kqueue is available.".format(
+            sys.platform
+        )
+    )
 
 
 def extract_message_text(payload):
@@ -108,16 +217,16 @@ def run_bridge(args):
         return 1
 
     fh = None
-    inotify_fd = None
+    watcher = None
     try:
         fh = open(rollout_path, "rb")
+        watcher = create_file_watcher(rollout_path)
         fh.seek(0, os.SEEK_END)
-        inotify_fd = init_inotify(rollout_path)
 
         queue_stdout = ""
         queue_stderr = ""
         if sent_message is not None:
-            codex_bin = shutil.which("codex") or "/home/xi/.local/bin/codex"
+            codex_bin = resolve_codex_bin()
             cmd = [codex_bin, "queue", "--thread", args.thread, "--message", sent_message]
             if args.resume:
                 cmd.append("--resume")
@@ -266,6 +375,21 @@ def run_bridge(args):
                 emit_json(payload_out)
             return code
 
+        def emit_timeout():
+            emit_json(
+                {
+                    "status": "timeout",
+                    "thread_id": args.thread,
+                    "seen_task_started": seen_task_started,
+                    "matched_user_message": matched_user_message,
+                    "events_seen": events_seen,
+                    "queue_stdout": queue_stdout,
+                    "queue_stderr": queue_stderr,
+                    "rollout_path": rollout_path,
+                }
+            )
+            return 124
+
         result = drain_new_lines()
         if result is not None:
             return handle_result(result)
@@ -274,51 +398,17 @@ def run_bridge(args):
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                emit_json(
-                    {
-                        "status": "timeout",
-                        "thread_id": args.thread,
-                        "seen_task_started": seen_task_started,
-                        "matched_user_message": matched_user_message,
-                        "events_seen": events_seen,
-                        "queue_stdout": queue_stdout,
-                        "queue_stderr": queue_stderr,
-                        "rollout_path": rollout_path,
-                    }
-                )
-                return 124
+                return emit_timeout()
 
-            ready, _, _ = select.select([inotify_fd], [], [], remaining)
-            if not ready:
-                emit_json(
-                    {
-                        "status": "timeout",
-                        "thread_id": args.thread,
-                        "seen_task_started": seen_task_started,
-                        "matched_user_message": matched_user_message,
-                        "events_seen": events_seen,
-                        "queue_stdout": queue_stdout,
-                        "queue_stderr": queue_stderr,
-                        "rollout_path": rollout_path,
-                    }
-                )
-                return 124
-
-            while True:
-                try:
-                    os.read(inotify_fd, 65536)
-                except BlockingIOError:
-                    break
+            if not watcher.wait(remaining):
+                return emit_timeout()
 
             result = drain_new_lines()
             if result is not None:
                 return handle_result(result)
     finally:
-        if inotify_fd is not None:
-            try:
-                os.close(inotify_fd)
-            except OSError:
-                pass
+        if watcher is not None:
+            watcher.close()
         if fh is not None:
             try:
                 fh.close()
@@ -328,7 +418,7 @@ def run_bridge(args):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Send a message via `codex queue` and wait via Linux inotify on the rollout JSONL."
+        description="Send a message via `codex queue` and wait via native file events (macOS kqueue / Linux inotify) on the rollout JSONL."
     )
     parser.add_argument("--thread", required=True, help="Target Codex thread/session UUID.")
     msg_group = parser.add_mutually_exclusive_group()
