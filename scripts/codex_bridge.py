@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""macOS kqueue / Linux inotify + `codex queue` bridge for Antigravity <-> Codex."""
+"""Start and continue Codex tasks or queue messages to interactive sessions."""
 
 import argparse
 import ctypes
@@ -10,7 +10,9 @@ import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 
 IN_MODIFY = 0x00000002
 IN_ATTRIB = 0x00000004
@@ -190,6 +192,68 @@ def emit_json(data):
     print(json.dumps(data, ensure_ascii=False))
 
 
+def handle_result(result, raw_message):
+    code, payload_out = result
+    if code == 0 and raw_message:
+        print(payload_out["message"])
+    else:
+        emit_json(payload_out)
+    return code
+
+
+def run_exec(args, message, env):
+    """Read the ID and reply from this invocation only, including on timeout."""
+    cmd = [resolve_codex_bin(), "exec", "--json"]
+    if args.cd:
+        cmd.extend(["-C", args.cd])
+    if args.continue_id:
+        cmd.extend(["resume", args.continue_id])
+    cmd.append("-")
+
+    started = time.monotonic()
+    result = {"status": "exec_failed", "thread_id": args.continue_id}
+    completed = False
+    reply = None
+    timed_out = False
+    # Tool output can be large. Read the event log one line at a time after exit.
+    with tempfile.TemporaryFile() as events:
+        try:
+            proc = subprocess.run(
+                cmd, input=message.encode("utf-8"), stdout=events, stderr=subprocess.PIPE,
+                env=env, timeout=args.timeout,
+            )
+        except OSError as exc:
+            return 1, dict(result, error=str(exc))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+
+        events.seek(0)
+        for line in events:
+            if not line.endswith(b"\n") and timed_out:
+                break  # The timeout may have interrupted a write.
+            event = json.loads(line)
+            kind = event["type"]
+            if kind == "thread.started":
+                result["thread_id"] = event["thread_id"]
+            elif kind == "item.completed":
+                item = event["item"]
+                if item["type"] == "agent_message" and item.get("phase") != "commentary":
+                    reply = item["text"]
+            elif kind == "turn.completed":
+                completed = True
+            elif kind == "turn.failed":
+                result["error"] = event["error"]["message"]
+
+    result["duration_ms"] = round((time.monotonic() - started) * 1000)
+    if timed_out:
+        return 124, dict(result, status="timeout")
+    if proc.returncode or not completed or not result["thread_id"] or "error" in result:
+        result["returncode"] = proc.returncode
+        result["stderr"] = proc.stderr.decode("utf-8", errors="replace")
+        return 1, result
+    return 0, dict(result, status="task_complete", message=reply or "")
+
+
 def run_bridge(args):
     codex_home = os.path.abspath(os.path.expanduser(args.codex_home))
     try:
@@ -198,12 +262,20 @@ def run_bridge(args):
         emit_json(
             {
                 "status": "message_file_error",
-                "thread_id": args.thread,
+                "thread_id": args.thread or args.continue_id,
                 "message_file": args.message_file,
                 "error": str(exc),
             }
         )
         return 1
+
+    env = os.environ.copy()
+    env["CODEX_HOME"] = codex_home
+    if args.new or args.continue_id:
+        if not sent_message or not sent_message.strip():
+            emit_json({"status": "message_required", "thread_id": args.continue_id})
+            return 1
+        return handle_result(run_exec(args, sent_message, env), args.raw_message)
 
     rollout_path = find_rollout_file(codex_home, args.thread)
     if not rollout_path:
@@ -232,8 +304,6 @@ def run_bridge(args):
                 cmd.append("--resume")
             if args.cd:
                 cmd.extend(["-C", args.cd])
-            env = os.environ.copy()
-            env["CODEX_HOME"] = codex_home
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
             except OSError as exc:
@@ -367,14 +437,6 @@ def run_bridge(args):
                     )
             return None
 
-        def handle_result(result):
-            code, payload_out = result
-            if code == 0 and args.raw_message:
-                print(payload_out.get("message", ""))
-            else:
-                emit_json(payload_out)
-            return code
-
         def emit_timeout():
             emit_json(
                 {
@@ -392,7 +454,7 @@ def run_bridge(args):
 
         result = drain_new_lines()
         if result is not None:
-            return handle_result(result)
+            return handle_result(result, args.raw_message)
 
         deadline = time.monotonic() + args.timeout
         while True:
@@ -405,7 +467,7 @@ def run_bridge(args):
 
             result = drain_new_lines()
             if result is not None:
-                return handle_result(result)
+                return handle_result(result, args.raw_message)
     finally:
         if watcher is not None:
             watcher.close()
@@ -418,11 +480,17 @@ def run_bridge(args):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Send a message via `codex queue` and wait via native file events (macOS kqueue / Linux inotify) on the rollout JSONL."
+        description="Start or continue a Codex task, or queue a message to an interactive session."
     )
-    parser.add_argument("--thread", required=True, help="Target Codex thread/session UUID.")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--new", action="store_true", help="Start a new Codex session with a message.")
+    target.add_argument(
+        "--continue", dest="continue_id", type=uuid.UUID, metavar="UUID",
+        help="Continue a session created with --new via `codex exec resume`.",
+    )
+    target.add_argument("--thread", help="Queue to or watch an existing interactive Codex session by UUID.")
     msg_group = parser.add_mutually_exclusive_group()
-    msg_group.add_argument("--message", default=None, help="Message text to queue.")
+    msg_group.add_argument("--message", default=None, help="Message text to send.")
     msg_group.add_argument(
         "--message-file",
         default=None,
@@ -436,7 +504,7 @@ def main():
     parser.add_argument(
         "--cd",
         default=None,
-        help="Pass -C <DIR> to `codex queue`.",
+        help="Pass -C <DIR> to Codex to set the working directory.",
     )
     parser.add_argument(
         "--codex-home",
@@ -455,6 +523,10 @@ def main():
         help="On task_complete, print only Codex's reply text instead of JSON.",
     )
     args = parser.parse_args()
+    if args.resume and args.thread is None:
+        parser.error("--resume applies only to --thread")
+    if args.continue_id:
+        args.continue_id = str(args.continue_id)
     sys.exit(run_bridge(args))
 
 
